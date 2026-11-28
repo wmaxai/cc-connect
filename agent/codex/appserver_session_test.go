@@ -298,6 +298,108 @@ func TestAppServerSession_SendStartsIdleTurn(t *testing.T) {
 	}
 }
 
+func TestAppServerSession_CancelTurnInterruptsActiveTurn(t *testing.T) {
+	s, stdin := newSendTestSession(t, "turn-1")
+
+	done := make(chan error, 1)
+	go func() {
+		done <- s.CancelTurn()
+	}()
+
+	request := waitForClientRequest(t, stdin)
+	if request.Method != "turn/interrupt" {
+		t.Fatalf("method = %q, want turn/interrupt", request.Method)
+	}
+	if got := request.Params["threadId"]; got != "thread-1" {
+		t.Fatalf("threadId = %v, want thread-1", got)
+	}
+	if got := request.Params["turnId"]; got != "turn-1" {
+		t.Fatalf("turnId = %v, want turn-1", got)
+	}
+
+	s.currentConn().handleResponse(rpcResponseEnvelope{ID: request.ID, Result: json.RawMessage(`{}`)})
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("CancelTurn() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for CancelTurn")
+	}
+
+	completedTurn, err := json.Marshal(map[string]any{
+		"threadId": "thread-1",
+		"turn":     map[string]any{"id": "turn-1", "status": "interrupted"},
+	})
+	if err != nil {
+		t.Fatalf("marshal interrupted turn: %v", err)
+	}
+	s.handleNotification("turn/completed", completedTurn)
+	event := waitForEvent(t, s.events)
+	if event.Type != core.EventResult || !event.Done {
+		t.Fatalf("event = %#v, want interrupted turn to finish with EventResult", event)
+	}
+	if currentTurn, _ := sendTestState(s); currentTurn != "" {
+		t.Fatalf("current turn = %q after interruption, want empty", currentTurn)
+	}
+}
+
+func TestAppServerSession_CancelTurnIsIdempotentWhenIdle(t *testing.T) {
+	s, stdin := newSendTestSession(t, "")
+	if err := s.CancelTurn(); err != nil {
+		t.Fatalf("CancelTurn() while idle error = %v", err)
+	}
+	if got := stdin.String(); got != "" {
+		t.Fatalf("CancelTurn() while idle wrote %q, want no request", got)
+	}
+}
+
+func TestAppServerSession_TerminalNotificationBeforeTurnStartResponse(t *testing.T) {
+	s, stdin := newSendTestSession(t, "")
+
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Send("start and finish quickly", "", nil, nil)
+	}()
+	request := waitForClientRequest(t, stdin)
+
+	startedTurn, err := json.Marshal(map[string]any{
+		"threadId": "thread-1",
+		"turn":     map[string]any{"id": "turn-2", "status": "inProgress"},
+	})
+	if err != nil {
+		t.Fatalf("marshal started turn: %v", err)
+	}
+	s.handleNotification("turn/started", startedTurn)
+
+	completedTurn, err := json.Marshal(map[string]any{
+		"threadId": "thread-1",
+		"turn":     map[string]any{"id": "turn-2", "status": "completed"},
+	})
+	if err != nil {
+		t.Fatalf("marshal completed turn: %v", err)
+	}
+	s.handleNotification("turn/completed", completedTurn)
+
+	resultJSON, err := json.Marshal(map[string]any{"turn": map[string]any{"id": "turn-2"}})
+	if err != nil {
+		t.Fatalf("marshal turn/start response: %v", err)
+	}
+	s.currentConn().handleResponse(rpcResponseEnvelope{ID: request.ID, Result: resultJSON})
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Send() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Send")
+	}
+
+	if currentTurn, _ := sendTestState(s); currentTurn != "" {
+		t.Fatalf("late turn/start response resurrected current turn %q", currentTurn)
+	}
+}
+
 func TestAppServerSession_SendRejectsMismatchedSteeringTurn(t *testing.T) {
 	s, stdin := newSendTestSession(t, "turn-1", "buffered answer")
 	_, err := sendAndRespond(t, s, stdin, "steer current work", map[string]any{"turnId": "turn-other"})

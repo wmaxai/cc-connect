@@ -3,17 +3,17 @@ package codex
 // appserver_conn.go — shared `codex app-server` processes.
 //
 // Upstream cc-connect spawns a private app-server child for every live agent
-// session, so N 入口 = N children (and `--listen ws://127.0.0.1:3845` made them
-// fight over one port). hermes' codex-sdk plugin shows the shape we want: one
-// long-lived app-server, N concurrent Codex threads multiplexed on that single
-// stdio stream, each thread pinned to its own cwd/provider through
-// `thread/start` / `thread/resume` / `turn/start` params.
+// session. A shared child can multiplex N Codex threads over one stdio stream,
+// pinning cwd/model/provider per thread. Process-wide environment cannot vary
+// per thread, however, so callers with different CC_SESSION_KEY / CC_PROJECT /
+// CC_DATA_DIR values still require separate children.
 //
 // Both shapes stay available, mirroring hermes' `multiplex_profiles` (off by
 // default there, and off by default here):
 //
 //   - app_server_scope = "process" (default) a private app-server per session
-//   - app_server_scope = "shared"  one app-server for the whole process
+//   - app_server_scope = "shared"  reuse an app-server when process-wide
+//                                  configuration and environment match
 //
 // `multiplex_profiles = true` is accepted as an alias for "shared", the way
 // hermes spells it.

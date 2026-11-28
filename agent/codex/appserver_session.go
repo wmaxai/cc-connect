@@ -190,6 +190,7 @@ type appServerSession struct {
 	stateMu      sync.Mutex
 	pendingMsgs  []string
 	currentTurn  string
+	turnRevision uint64 // terminal notifications can precede the turn/start response
 	preambleSent bool
 
 	runtimeMu sync.RWMutex
@@ -198,7 +199,8 @@ type appServerSession struct {
 }
 
 const (
-	appServerUsageRefreshTimeout = 1500 * time.Millisecond
+	appServerUsageRefreshTimeout  = 1500 * time.Millisecond
+	appServerTurnInterruptTimeout = 5 * time.Second
 )
 
 // appServerAttachAttempts bounds the retries for a thread that is still held by
@@ -576,6 +578,7 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 	}
 
 	s.stateMu.Lock()
+	turnRevision := s.turnRevision
 	activeTurn := s.currentTurn
 	if activeTurn == "" && !s.preambleSent {
 		prompt = prependCodexPromptPreamble(prompt, s.promptPreamble)
@@ -604,10 +607,10 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 	if activeTurn != "" {
 		return s.steerTurn(threadID, activeTurn, input)
 	}
-	return s.startTurn(threadID, input)
+	return s.startTurn(threadID, input, turnRevision)
 }
 
-func (s *appServerSession) startTurn(threadID string, input []map[string]any) error {
+func (s *appServerSession) startTurn(threadID string, input []map[string]any, turnRevision uint64) error {
 	c, err := s.ensureThreadAttached()
 	if err != nil {
 		return err
@@ -635,6 +638,17 @@ func (s *appServerSession) startTurn(threadID string, input []map[string]any) er
 	}
 
 	s.stateMu.Lock()
+	if s.turnRevision != turnRevision {
+		// A turn/started + turn/completed pair may arrive while the turn/start
+		// response is still in flight. Do not resurrect the completed turn by
+		// assigning its id after the terminal notification already cleared it.
+		s.stateMu.Unlock()
+		return nil
+	}
+	if !s.alive.Load() {
+		s.stateMu.Unlock()
+		return fmt.Errorf("codex app-server transport closed during turn/start")
+	}
 	s.currentTurn = resp.Turn.ID
 	s.pendingMsgs = s.pendingMsgs[:0]
 	s.stateMu.Unlock()
@@ -1088,7 +1102,42 @@ func (s *appServerSession) Alive() bool {
 	return s.alive.Load()
 }
 
+// CancelTurn asks app-server to interrupt the active turn without destroying
+// the thread. The official protocol returns {} for turn/interrupt and later
+// emits turn/completed with status "interrupted".
+func (s *appServerSession) CancelTurn() error {
+	threadID := strings.TrimSpace(s.CurrentSessionID())
+	s.stateMu.Lock()
+	turnID := strings.TrimSpace(s.currentTurn)
+	s.stateMu.Unlock()
+	if threadID == "" || turnID == "" {
+		return nil
+	}
+
+	c := s.currentConn()
+	if c == nil || !c.Alive() {
+		return fmt.Errorf("codex app-server transport is not available")
+	}
+	params := map[string]any{
+		"threadId": threadID,
+		"turnId":   turnID,
+	}
+	if err := c.requestWithTimeout("turn/interrupt", params, nil, appServerTurnInterruptTimeout); err != nil {
+		return fmt.Errorf("codex app-server turn/interrupt: %w", err)
+	}
+	slog.Info("codex app-server turn interrupted",
+		"thread_id", threadID, "turn_id", turnID, "pid", c.pid())
+	return nil
+}
+
 func (s *appServerSession) Close() error {
+	// Closing is also the final safety net for callers that do not implement the
+	// AgentSessionCanceller flow. Best-effort interrupt first so a shared
+	// app-server does not keep executing a turn after this thread is detached.
+	if err := s.CancelTurn(); err != nil {
+		slog.Warn("codex app-server: failed to interrupt turn during Close",
+			"thread_id", s.CurrentSessionID(), "error", err)
+	}
 	s.alive.Store(false)
 	s.cancel()
 
@@ -1573,6 +1622,7 @@ func (s *appServerSession) completeTurn() {
 		return
 	}
 	s.currentTurn = ""
+	s.turnRevision++
 	s.stateMu.Unlock()
 	s.flushPendingAsText()
 	s.emit(core.Event{Type: core.EventResult, SessionID: s.CurrentSessionID(), Done: true})
@@ -1585,6 +1635,7 @@ func (s *appServerSession) failTurn(err error) {
 		return
 	}
 	s.currentTurn = ""
+	s.turnRevision++
 	s.pendingMsgs = s.pendingMsgs[:0]
 	s.stateMu.Unlock()
 	s.emitError(err)
