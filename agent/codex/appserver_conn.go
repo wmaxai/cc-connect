@@ -336,7 +336,10 @@ type appServerConn struct {
 	pooled   bool
 }
 
-const appServerRequestTimeout = 120 * time.Second
+const (
+	appServerRequestTimeout  = 120 * time.Second
+	appServerStderrLineLimit = 64 * 1024
+)
 
 // appServerStopGrace is how long a closing child gets to exit on SIGTERM before
 // it is killed. codex exits in well under a second; the margin is for a turn
@@ -720,24 +723,17 @@ func (c *appServerConn) forgetSession(s *appServerSession) {
 
 func (c *appServerConn) readLoop(r io.Reader) {
 	defer c.wg.Done()
-	scanner := bufio.NewScanner(r)
-	scanBuf := make([]byte, 0, 64*1024)
-	const maxLineSize = 10 * 1024 * 1024 // 10MB
-	scanner.Buffer(scanBuf, maxLineSize)
-
-	for scanner.Scan() {
+	err := readJSONLines(r, func(data []byte) error {
 		select {
 		case <-c.ctx.Done():
-			return
+			return c.ctx.Err()
 		default:
 		}
-
-		data := scanner.Bytes()
 
 		var probe map[string]json.RawMessage
 		if err := json.Unmarshal(data, &probe); err != nil {
 			slog.Debug("codex app-server: invalid JSON", "error", err)
-			continue
+			return nil
 		}
 
 		_, hasID := probe["id"]
@@ -748,7 +744,7 @@ func (c *appServerConn) readLoop(r io.Reader) {
 			var resp rpcResponseEnvelope
 			if err := json.Unmarshal(data, &resp); err != nil {
 				slog.Debug("codex app-server: bad response envelope", "error", err)
-				continue
+				return nil
 			}
 			c.handleResponse(resp)
 
@@ -759,40 +755,42 @@ func (c *appServerConn) readLoop(r io.Reader) {
 			var notif rpcNotificationEnvelope
 			if err := json.Unmarshal(data, &notif); err != nil {
 				slog.Debug("codex app-server: bad notification envelope", "error", err)
-				continue
+				return nil
 			}
 			c.routeNotification(notif.Method, notif.Params)
 		}
-	}
+		return nil
+	})
 
-	err := scanner.Err()
-	if err != nil {
-		if c.ctx.Err() == nil && !errors.Is(err, io.EOF) {
-			slog.Warn("codex app-server read failed", "error", err)
-			if errors.Is(err, bufio.ErrTooLong) {
-				c.failAll(fmt.Errorf("codex app-server line exceeds max size (%d bytes): %w", maxLineSize, err))
-			} else {
-				c.failAll(fmt.Errorf("codex app-server connection closed: %w", err))
-			}
-		}
+	if err != nil && c.ctx.Err() == nil && !errors.Is(err, io.EOF) {
+		slog.Warn("codex app-server read failed", "error", err)
+		c.failAll(fmt.Errorf("codex app-server connection closed: %w", err))
 	}
 	c.shutdown(io.EOF)
 }
 
 func (c *appServerConn) stderrLoop(r io.Reader) {
 	defer c.wg.Done()
-	scanner := bufio.NewScanner(r)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	reader := bufio.NewReaderSize(r, appServerStderrLineLimit)
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		line := strings.TrimSpace(string(chunk))
+		if errors.Is(err, bufio.ErrBufferFull) {
+			// Keep draining an over-long line; otherwise a full pipe stalls
+			// every session sharing this app-server child.
+			for errors.Is(err, bufio.ErrBufferFull) {
+				_, err = reader.ReadSlice('\n')
+			}
+			slog.Debug("codex app-server stderr (truncated)", "line", line)
+		} else if line != "" {
+			slog.Debug("codex app-server stderr", "line", line)
 		}
-		slog.Debug("codex app-server stderr", "line", line)
-	}
-	if err := scanner.Err(); err != nil && c.ctx.Err() == nil {
-		slog.Debug("codex app-server stderr read failed", "error", err)
+		if err != nil {
+			if !errors.Is(err, io.EOF) && c.ctx.Err() == nil {
+				slog.Debug("codex app-server stderr read failed", "error", err)
+			}
+			return
+		}
 	}
 }
 
@@ -897,6 +895,19 @@ func appServerThreadID(paramsRaw json.RawMessage) string {
 	return strings.TrimSpace(probe.ThreadID)
 }
 
+func appServerTurnID(paramsRaw json.RawMessage) string {
+	if len(paramsRaw) == 0 {
+		return ""
+	}
+	var probe struct {
+		TurnID string `json:"turnId"`
+	}
+	if err := json.Unmarshal(paramsRaw, &probe); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(probe.TurnID)
+}
+
 func (c *appServerConn) routeServerRequest(probe map[string]json.RawMessage) {
 	rawID := probe["id"]
 	var method string
@@ -913,6 +924,10 @@ func (c *appServerConn) routeServerRequest(probe map[string]json.RawMessage) {
 	// No live session owns this thread any more (its session closed while the
 	// turn was still running). Answer with the safe default so a turn never
 	// stalls on an approval nobody can see.
+	c.rejectServerRequest(rawID, method)
+}
+
+func (c *appServerConn) rejectServerRequest(rawID json.RawMessage, method string) {
 	switch method {
 	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
 		_ = c.writeJSON(map[string]any{"jsonrpc": "2.0", "id": rawID,
@@ -923,6 +938,12 @@ func (c *appServerConn) routeServerRequest(probe map[string]json.RawMessage) {
 	case "item/tool/requestUserInput":
 		_ = c.writeJSON(map[string]any{"jsonrpc": "2.0", "id": rawID,
 			"result": appServerRequestUserInputResponse{Answers: map[string]appServerRequestUserInputAnswer{}}})
+	case "item/tool/call":
+		_ = c.writeJSON(map[string]any{"jsonrpc": "2.0", "id": rawID,
+			"result": map[string]any{
+				"success":      false,
+				"contentItems": []map[string]any{{"type": "inputText", "text": "tool not available on this client"}},
+			}})
 	default:
 		_ = c.writeJSON(map[string]any{"jsonrpc": "2.0", "id": rawID,
 			"error": map[string]any{"code": -32601, "message": "method not found"}})

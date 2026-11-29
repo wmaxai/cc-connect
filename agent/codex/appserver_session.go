@@ -3,6 +3,7 @@ package codex
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -36,22 +37,31 @@ type initResponse struct {
 	ProtocolVersion string `json:"protocolVersion"`
 }
 
+// appServerActivePermissionProfile identifies the permissions selected by Codex.
+type appServerActivePermissionProfile struct {
+	ID string `json:"id"`
+}
+
+// threadStartResponse carries the new thread metadata and permission provenance.
 type threadStartResponse struct {
-	Cwd             string  `json:"cwd"`
-	Model           string  `json:"model"`
-	ModelProvider   string  `json:"modelProvider"`
-	ReasoningEffort *string `json:"reasoningEffort"`
-	Thread          struct {
+	ActivePermissionProfile *appServerActivePermissionProfile `json:"activePermissionProfile"`
+	Cwd                     string                            `json:"cwd"`
+	Model                   string                            `json:"model"`
+	ModelProvider           string                            `json:"modelProvider"`
+	ReasoningEffort         *string                           `json:"reasoningEffort"`
+	Thread                  struct {
 		ID string `json:"id"`
 	} `json:"thread"`
 }
 
+// threadResumeResponse carries the resumed thread metadata and permission provenance.
 type threadResumeResponse struct {
-	Cwd             string  `json:"cwd"`
-	Model           string  `json:"model"`
-	ModelProvider   string  `json:"modelProvider"`
-	ReasoningEffort *string `json:"reasoningEffort"`
-	Thread          struct {
+	ActivePermissionProfile *appServerActivePermissionProfile `json:"activePermissionProfile"`
+	Cwd                     string                            `json:"cwd"`
+	Model                   string                            `json:"model"`
+	ModelProvider           string                            `json:"modelProvider"`
+	ReasoningEffort         *string                           `json:"reasoningEffort"`
+	Thread                  struct {
 		ID string `json:"id"`
 	} `json:"thread"`
 }
@@ -78,7 +88,8 @@ type turnNotification struct {
 		ID     string `json:"id"`
 		Status string `json:"status"`
 		Error  *struct {
-			Message string `json:"message"`
+			Message        string          `json:"message"`
+			CodexErrorInfo json.RawMessage `json:"codexErrorInfo"`
 		} `json:"error"`
 	} `json:"turn"`
 }
@@ -148,14 +159,17 @@ type appServerRequestUserInputAnswer struct {
 	Answers []string `json:"answers"`
 }
 
+// appServerSession owns the stdio JSON-RPC transport and the active thread state.
 type appServerSession struct {
-	workDir        string
-	model          string
-	effort         string
-	mode           string
-	baseURL        string
-	modelProvider  string
-	promptPreamble string
+	workDir                 string
+	model                   string
+	effort                  string
+	mode                    string
+	permissionProfile       string
+	baseURL                 string
+	modelProvider           string
+	promptPreamble          string
+	requestUserInputTimeout time.Duration
 
 	events chan core.Event
 	// eventsMu guards the channel close: the shared app-server routes
@@ -201,6 +215,9 @@ type appServerSession struct {
 const (
 	appServerUsageRefreshTimeout  = 1500 * time.Millisecond
 	appServerTurnInterruptTimeout = 5 * time.Second
+	// defaultRequestUserInputTimeout is how long an AskUserQuestion waits for
+	// the user's answer before being declined.
+	defaultRequestUserInputTimeout = 5 * time.Minute
 )
 
 // appServerAttachAttempts bounds the retries for a thread that is still held by
@@ -244,22 +261,33 @@ func (s *appServerSession) resumeThread(c *appServerConn, threadID string, param
 	return resp, fmt.Errorf("codex session is still held by a previous codex process, please retry in a moment: %w", err)
 }
 
-func newAppServerSession(ctx context.Context, base appServerConnBase, workDir, model, effort, mode, resumeID, baseURL, modelProvider string, systemPrompt string, appendPrompt string) (*appServerSession, error) {
+// userInputTimeout returns the configured AskUserQuestion wait, or the default.
+func (s *appServerSession) userInputTimeout() time.Duration {
+	if s.requestUserInputTimeout > 0 {
+		return s.requestUserInputTimeout
+	}
+	return defaultRequestUserInputTimeout
+}
+
+// newAppServerSession creates a thread-backed session on the shared app-server.
+func newAppServerSession(ctx context.Context, base appServerConnBase, workDir, model, effort, mode, resumeID, baseURL, modelProvider string, systemPrompt string, appendPrompt string, permissionProfile string, requestUserInputTimeout time.Duration) (*appServerSession, error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	s := &appServerSession{
-		connBase:         base,
-		workDir:          workDir,
-		model:            model,
-		effort:           effort,
-		mode:             mode,
-		baseURL:          baseURL,
-		modelProvider:    modelProvider,
-		promptPreamble:   buildCodexPromptPreamble(systemPrompt, appendPrompt),
-		events:           make(chan core.Event, 128),
-		ctx:              sessionCtx,
-		cancel:           cancel,
-		pendingApprovals: make(map[string]chan core.PermissionResult),
-		preambleSent:     resumeID != "" && resumeID != core.ContinueSession,
+		connBase:                base,
+		workDir:                 workDir,
+		model:                   model,
+		effort:                  effort,
+		mode:                    mode,
+		permissionProfile:       permissionProfile,
+		baseURL:                 baseURL,
+		modelProvider:           modelProvider,
+		promptPreamble:          buildCodexPromptPreamble(systemPrompt, appendPrompt),
+		requestUserInputTimeout: requestUserInputTimeout,
+		events:                  make(chan core.Event, 128),
+		ctx:                     sessionCtx,
+		cancel:                  cancel,
+		pendingApprovals:        make(map[string]chan core.PermissionResult),
+		preambleSent:            resumeID != "" && resumeID != core.ContinueSession,
 	}
 	s.alive.Store(true)
 
@@ -318,6 +346,7 @@ func (s *appServerSession) currentConn() *appServerConn {
 // itself survives on disk, so the next turn re-resumes it on a fresh process.
 func (s *appServerSession) transportLost(err error) {
 	s.attachedGen.Store(0)
+	s.rejectPendingApprovals(err)
 	if err != nil {
 		s.failRunningTurn(fmt.Errorf("codex app-server: %w", err))
 	}
@@ -352,6 +381,7 @@ func appServerListenURL(url string) string {
 	return listenURL
 }
 
+// ensureThread starts or resumes a thread and checks that its configured permission profile took effect.
 func (s *appServerSession) ensureThread(resumeID string) error {
 	c, err := s.transport()
 	if err != nil {
@@ -360,14 +390,23 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 	if resumeID != "" && resumeID != core.ContinueSession {
 		params := s.threadRequestParams()
 		params["threadId"] = resumeID
-		params["persistExtendedHistory"] = true
+		// cc-connect only needs the thread metadata; without this Codex
+		// hydrates every past turn into the response, which grows with the
+		// thread and can reach tens of MB on one JSON-RPC line.
+		params["excludeTurns"] = true
 
 		resp, err := s.resumeThread(c, resumeID, params)
 		if err == nil {
 			if resp.Thread.ID == "" {
 				return fmt.Errorf("codex app-server resume returned empty thread id")
 			}
+			if err := s.validatePermissionProfile(resp.ActivePermissionProfile); err != nil {
+				return err
+			}
 			s.applyThreadRuntimeState(resp.Cwd, resp.Model, resp.ReasoningEffort)
+			if provider := strings.TrimSpace(resp.ModelProvider); provider != "" {
+				s.modelProvider = provider
+			}
 			s.threadID.Store(resp.Thread.ID)
 			s.bindTo(c)
 			slog.Info("codex app-server thread resumed", "thread_id", resp.Thread.ID,
@@ -393,6 +432,9 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 	}
 	if resp.Thread.ID == "" {
 		return fmt.Errorf("codex app-server start returned empty thread id")
+	}
+	if err := s.validatePermissionProfile(resp.ActivePermissionProfile); err != nil {
+		return err
 	}
 	s.applyThreadRuntimeState(resp.Cwd, resp.Model, resp.ReasoningEffort)
 	if provider := strings.TrimSpace(resp.ModelProvider); provider != "" {
@@ -462,6 +504,21 @@ func (s *appServerSession) ensureThreadAttached() (*appServerConn, error) {
 	return c, nil
 }
 
+// validatePermissionProfile rejects ignored or replaced profiles, including older servers that do not support the field.
+func (s *appServerSession) validatePermissionProfile(active *appServerActivePermissionProfile) error {
+	if s.permissionProfile == "" {
+		return nil
+	}
+	if active == nil {
+		return fmt.Errorf("codex app-server: permission profile %q was not confirmed; use a Codex version supporting named permission profiles", s.permissionProfile)
+	}
+	if active.ID != s.permissionProfile {
+		return fmt.Errorf("codex app-server: requested permission profile %q, received %q", s.permissionProfile, active.ID)
+	}
+	return nil
+}
+
+// threadRequestParams selects either named permissions or a legacy sandbox, never both.
 func (s *appServerSession) threadRequestParams() map[string]any {
 	params := map[string]any{
 		"experimentalRawEvents":  false,
@@ -480,7 +537,9 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 	}
 	if approval, sandbox := appServerModeSettings(s.mode); approval != "" {
 		params["approvalPolicy"] = approval
-		if sandbox != "" {
+		if s.permissionProfile != "" {
+			params["permissions"] = s.permissionProfile
+		} else if sandbox != "" {
 			params["sandbox"] = sandbox
 		}
 	}
@@ -645,6 +704,10 @@ func (s *appServerSession) startTurn(threadID string, input []map[string]any, tu
 		s.stateMu.Unlock()
 		return nil
 	}
+	if !c.Alive() {
+		s.stateMu.Unlock()
+		return fmt.Errorf("codex app-server transport closed during turn/start")
+	}
 	if !s.alive.Load() {
 		s.stateMu.Unlock()
 		return fmt.Errorf("codex app-server transport closed during turn/start")
@@ -669,6 +732,15 @@ func (s *appServerSession) steerTurn(threadID, expectedTurnID string, input []ma
 
 	var resp turnSteerResponse
 	if err := c.request("turn/steer", params, &resp); err != nil {
+		s.stateMu.Lock()
+		if s.currentTurn == expectedTurnID {
+			// A turn can finish before its delayed turn/start response is
+			// installed. Do not strand every later message on a stale ID;
+			// the next user message gets a normal turn/start instead.
+			s.currentTurn = ""
+			s.turnRevision++
+		}
+		s.stateMu.Unlock()
 		return fmt.Errorf("codex app-server turn/steer: %w", err)
 	}
 	if resp.TurnID == "" {
@@ -726,6 +798,15 @@ func (s *appServerSession) RespondPermission(requestID string, result core.Permi
 // session's thread. The conn has already resolved the threadId to this session,
 // so every reply goes back out over that shared transport.
 func (s *appServerSession) handleServerRequest(c *appServerConn, rawID json.RawMessage, method string, params json.RawMessage) {
+	if turnID := appServerTurnID(params); turnID != "" {
+		s.stateMu.Lock()
+		currentTurn := s.currentTurn
+		s.stateMu.Unlock()
+		if currentTurn == "" || turnID != currentTurn {
+			c.rejectServerRequest(rawID, method)
+			return
+		}
+	}
 	switch method {
 	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
 		s.handleApprovalRequest(c, rawID, method, params)
@@ -898,7 +979,7 @@ func (s *appServerSession) handleRequestUserInput(c *appServerConn, rawID json.R
 	})
 
 	go func() {
-		timer := time.NewTimer(5 * time.Minute)
+		timer := time.NewTimer(s.userInputTimeout())
 		defer timer.Stop()
 		var result core.PermissionResult
 		select {
@@ -1168,7 +1249,7 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 	switch method {
 	case "turn/started":
 		var notif turnNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsThreadNotification(method, notif.ThreadID) {
 			s.stateMu.Lock()
 			s.currentTurn = notif.Turn.ID
 			s.pendingMsgs = s.pendingMsgs[:0]
@@ -1178,19 +1259,19 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 
 	case "item/started":
 		var notif itemNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsTurnNotification(method, notif.ThreadID, notif.TurnID) {
 			s.handleItemStarted(notif.Item)
 		}
 
 	case "item/completed":
 		var notif itemNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsTurnNotification(method, notif.ThreadID, notif.TurnID) {
 			s.handleItemCompleted(notif.Item)
 		}
 
 	case "turn/completed":
 		var notif turnNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsTurnNotification(method, notif.ThreadID, notif.Turn.ID) {
 			if strings.EqualFold(strings.TrimSpace(notif.Turn.Status), "failed") || notif.Turn.Error != nil {
 				errMsg := ""
 				if notif.Turn.Error != nil {
@@ -1199,6 +1280,16 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 				if errMsg == "" {
 					errMsg = "turn failed (no details)"
 				}
+				// TurnError.codexErrorInfo is the app-server v2 typed error;
+				// usageLimitExceeded is a unit variant, so it decodes as a string.
+				if notif.Turn.Error != nil {
+					var code string
+					_ = json.Unmarshal(notif.Turn.Error.CodexErrorInfo, &code)
+					if code == "usageLimitExceeded" {
+						s.failTurn(quotaError{})
+						break
+					}
+				}
 				s.failTurn(fmt.Errorf("%s", errMsg))
 			} else {
 				s.completeTurn()
@@ -1206,16 +1297,11 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 		}
 
 	case "thread/status/changed":
-		var notif struct {
-			ThreadID string `json:"threadId"`
-			Status   struct {
-				Type string `json:"type"`
-			} `json:"status"`
-		}
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil && notif.Status.Type == "idle" {
-			// In codex 0.125+, thread going idle signals turn completion.
-			s.completeTurn()
-		}
+		// Thread status has neither a turn ID nor a terminal outcome. An idle
+		// notification may precede the final items or a failed turn/completed,
+		// and a delayed idle may belong to the previous turn. Only the matching
+		// turn/completed notification can finish the active turn.
+		return
 
 	case "account/rateLimits/updated":
 		var notif appServerRateLimitsResponse
@@ -1225,16 +1311,48 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 
 	case "thread/tokenUsage/updated":
 		var notif appServerThreadTokenUsageNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsTurnNotification(method, notif.ThreadID, notif.TurnID) {
 			s.storeContextUsage(mapAppServerTokenUsage(notif))
 		}
 
 	case "error":
 		var notif errorNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil && strings.TrimSpace(notif.Message) != "" {
-			s.emitError(fmt.Errorf("%s", notif.Message))
+			err := fmt.Errorf("%s", notif.Message)
+			if !s.failTurn(err) {
+				s.emitError(err) // retain connection errors outside an active turn
+			}
 		}
 	}
+}
+
+func (s *appServerSession) acceptsThreadNotification(method, threadID string) bool {
+	currentThreadID := s.CurrentSessionID()
+	if threadID == "" || currentThreadID == "" || threadID == currentThreadID {
+		return true
+	}
+	slog.Debug("codex app-server: ignoring notification for another thread",
+		"method", method, "thread_id", threadID, "current_thread_id", currentThreadID)
+	return false
+}
+
+func (s *appServerSession) acceptsTurnNotification(method, threadID, turnID string) bool {
+	if !s.acceptsThreadNotification(method, threadID) {
+		return false
+	}
+	if turnID == "" {
+		return true
+	}
+
+	s.stateMu.Lock()
+	currentTurn := s.currentTurn
+	s.stateMu.Unlock()
+	if currentTurn == "" || turnID == currentTurn {
+		return true
+	}
+	slog.Debug("codex app-server: ignoring notification for another turn",
+		"method", method, "turn_id", turnID, "current_turn_id", currentTurn)
+	return false
 }
 
 func (s *appServerSession) handleItemStarted(item map[string]any) {
@@ -1288,6 +1406,9 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 		}
 
 	case "agentMessage":
+		if s.handleAsyncUserInput(item) {
+			return
+		}
 		text, _ := item["text"].(string)
 		if strings.TrimSpace(text) == "" {
 			break
@@ -1628,17 +1749,18 @@ func (s *appServerSession) completeTurn() {
 	s.emit(core.Event{Type: core.EventResult, SessionID: s.CurrentSessionID(), Done: true})
 }
 
-func (s *appServerSession) failTurn(err error) {
+func (s *appServerSession) failTurn(err error) bool {
 	s.stateMu.Lock()
 	if s.currentTurn == "" {
 		s.stateMu.Unlock()
-		return
+		return false
 	}
 	s.currentTurn = ""
 	s.turnRevision++
 	s.pendingMsgs = s.pendingMsgs[:0]
 	s.stateMu.Unlock()
 	s.emitError(err)
+	return true
 }
 
 func (s *appServerSession) flushPendingAsThinking() {
@@ -1674,15 +1796,40 @@ func (s *appServerSession) emit(event core.Event) {
 		return
 	}
 	select {
-	case s.events <- event:
+	case <-s.ctx.Done():
+		return
 	default:
-		slog.Warn("codex appserver: event channel full, dropping event", "type", event.Type)
 	}
+	select {
+	case s.events <- event:
+		return
+	default:
+	}
+	if event.Type == core.EventResult || event.Type == core.EventError || event.Done {
+		// Preserve FIFO and terminal delivery. Close cancels this wait before
+		// taking eventsMu to close the channel.
+		select {
+		case s.events <- event:
+		case <-s.ctx.Done():
+		}
+		return
+	}
+	slog.Warn("codex appserver: event channel full, dropping event", "type", event.Type)
 }
+
+// A structured, terminal quota refusal; raw provider messages are not retained.
+type quotaError struct{}
+
+func (quotaError) Error() string { return "quota exhausted" }
 
 func (s *appServerSession) emitError(err error) {
 	if err == nil {
 		return
 	}
-	s.emit(core.Event{Type: core.EventError, Error: err})
+	event := core.Event{Type: core.EventError, Error: err}
+	var quota quotaError
+	if errors.As(err, &quota) {
+		event.Metadata = map[string]any{"quota_exhausted": true}
+	}
+	s.emit(event)
 }
