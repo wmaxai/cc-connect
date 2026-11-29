@@ -47,12 +47,12 @@ func TestLive_SharedAppServerRunsTwoProjectsAtOnce(t *testing.T) {
 	baseA, baseB := base, base
 	baseA.workDir, baseB.workDir = dirA, dirB
 
-	sessionA, err := newAppServerSession(ctx, baseA, dirA, "", "", "yolo", "", "", "", "", "")
+	sessionA, err := newAppServerSession(ctx, baseA, dirA, "", "", "yolo", "", "", "", "", "", "", 0)
 	if err != nil {
 		t.Fatalf("session A: %v", err)
 	}
 	defer func() { _ = sessionA.Close() }()
-	sessionB, err := newAppServerSession(ctx, baseB, dirB, "", "", "yolo", "", "", "", "", "")
+	sessionB, err := newAppServerSession(ctx, baseB, dirB, "", "", "yolo", "", "", "", "", "", "", 0)
 	if err != nil {
 		t.Fatalf("session B: %v", err)
 	}

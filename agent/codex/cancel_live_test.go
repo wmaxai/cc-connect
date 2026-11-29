@@ -47,7 +47,7 @@ func TestLive_CancelTurnInterruptsRealAppServerTurn(t *testing.T) {
 		workDir:   workDir,
 		scope:     appServerScopeProcess,
 	}
-	session, err := newAppServerSession(ctx, base, workDir, "", "", "yolo", "", "", "", "", "")
+	session, err := newAppServerSession(ctx, base, workDir, "", "", "yolo", "", "", "", "", "", "", 0)
 	if err != nil {
 		t.Fatalf("start session: %v", err)
 	}

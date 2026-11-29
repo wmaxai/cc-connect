@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -131,12 +136,84 @@ func TestAppServerSession_HandleThreadTokenUsageUpdatedCachesContextUsage(t *tes
 	}
 }
 
-func TestAppServerSession_FailedTurnEmitsError(t *testing.T) {
-	s := &appServerSession{
-		events:      make(chan core.Event, 2),
-		currentTurn: "turn-1",
-		pendingMsgs: []string{"partial reasoning"},
+func TestAppServerSession_IgnoresSubagentLifecycleNotifications(t *testing.T) {
+	s := newNotificationTestSession(t, "parent-turn")
+	s.threadID.Store("parent-thread")
+
+	s.handleNotification("turn/started", notificationProbe(t, map[string]any{
+		"threadId": "child-thread",
+		"turn":     map[string]any{"id": "child-turn", "status": "inProgress"},
+	}))
+	if got := appServerCurrentTurn(s); got != "parent-turn" {
+		t.Fatalf("current turn = %q after child turn started, want parent-turn", got)
 	}
+
+	s.handleNotification("item/completed", notificationProbe(t, map[string]any{
+		"threadId": "child-thread",
+		"turnId":   "child-turn",
+		"item":     map[string]any{"type": "agentMessage", "text": "child-only answer"},
+	}))
+	if got := appServerPendingMessages(s); len(got) != 0 {
+		t.Fatalf("pending messages = %v after child item, want none", got)
+	}
+
+	s.handleNotification("turn/completed", notificationProbe(t, map[string]any{
+		"threadId": "child-thread",
+		"turn":     map[string]any{"id": "child-turn", "status": "completed"},
+	}))
+	s.handleNotification("thread/status/changed", notificationProbe(t, map[string]any{
+		"threadId": "child-thread",
+		"status":   map[string]any{"type": "idle"},
+	}))
+	if got := appServerCurrentTurn(s); got != "parent-turn" {
+		t.Fatalf("current turn = %q after child completion, want parent-turn", got)
+	}
+	select {
+	case event := <-s.events:
+		t.Fatalf("child lifecycle emitted event %#v, want none", event)
+	default:
+	}
+
+	s.handleNotification("item/completed", notificationProbe(t, map[string]any{
+		"threadId": "parent-thread",
+		"turnId":   "parent-turn",
+		"item":     map[string]any{"type": "agentMessage", "text": "parent answer"},
+	}))
+	s.handleNotification("turn/completed", notificationProbe(t, map[string]any{
+		"threadId": "parent-thread",
+		"turn":     map[string]any{"id": "parent-turn", "status": "completed"},
+	}))
+
+	textEvent := <-s.events
+	if textEvent.Type != core.EventText || textEvent.Content != "parent answer" {
+		t.Fatalf("text event = %#v, want parent answer", textEvent)
+	}
+	resultEvent := <-s.events
+	if resultEvent.Type != core.EventResult || !resultEvent.Done {
+		t.Fatalf("result event = %#v, want completed parent result", resultEvent)
+	}
+}
+
+func TestAppServerSession_IgnoresSubagentTokenUsageNotifications(t *testing.T) {
+	s := &appServerSession{}
+	s.threadID.Store("parent-thread")
+	s.currentTurn = "parent-turn"
+
+	s.handleNotification("thread/tokenUsage/updated", tokenUsageNotificationProbe(t, "parent-thread", "parent-turn", 1234))
+	s.handleNotification("thread/tokenUsage/updated", tokenUsageNotificationProbe(t, "child-thread", "child-turn", 9876))
+
+	usage := s.GetContextUsage()
+	if usage == nil {
+		t.Fatal("GetContextUsage() = nil, want parent usage")
+	}
+	if usage.UsedTokens != 1234 {
+		t.Fatalf("used tokens = %d after child update, want parent value 1234", usage.UsedTokens)
+	}
+}
+
+func TestAppServerSession_FailedTurnEmitsError(t *testing.T) {
+	s := newNotificationTestSession(t, "turn-1")
+	s.pendingMsgs = []string{"partial reasoning"}
 
 	raw, err := json.Marshal(map[string]any{
 		"threadId": "thread-1",
@@ -218,6 +295,128 @@ func TestAppServerConn_RequestTimeoutIncludesBlockedStdinWrite(t *testing.T) {
 
 	if !stdin.Closed() {
 		t.Fatal("blocked stdin was not closed after timeout")
+	}
+}
+
+func TestAppServerSession_ReadLoopHandlesLargeResponseLine(t *testing.T) {
+	ch := make(chan rpcResponseEnvelope, 1)
+	c := newTestConn(&lockedWriteCloser{})
+	t.Cleanup(func() { _ = c.Close() })
+	c.pending[1] = ch
+
+	var input bytes.Buffer
+	input.WriteString(`{"jsonrpc":"2.0","id":1,"result":{"cwd":"/tmp/project","model":"gpt-test","reasoningEffort":"high","thread":{"id":"thread-large"},"initialTurnsPage":{"data":"`)
+	input.WriteString(strings.Repeat("x", 11*1024*1024))
+	input.WriteString(`"}}}` + "\n")
+
+	c.wg.Add(1)
+	go c.readLoop(&input)
+
+	select {
+	case resp := <-ch:
+		if resp.Error != nil {
+			t.Fatalf("response error = %v", resp.Error)
+		}
+		var decoded threadResumeResponse
+		if err := json.Unmarshal(resp.Result, &decoded); err != nil {
+			t.Fatalf("unmarshal result: %v", err)
+		}
+		if decoded.Thread.ID != "thread-large" {
+			t.Fatalf("thread id = %q, want thread-large", decoded.Thread.ID)
+		}
+	case <-time.After(30 * time.Second):
+		// The budget is for a hung read loop, not for machine speed: what this
+		// asserts is that readJSONLines has no 64 KB scanner cap, and decoding
+		// 11 MB on a loaded CI runner can take far longer than the 2 s it used
+		// to allow (2026-10-29: it timed out there while green on every local
+		// run and on the CI re-run of the same commit).
+		t.Fatal("timed out waiting for large response")
+	}
+
+	c.wg.Wait()
+}
+
+func TestAppServerSession_StderrLoopDrainsPastOverlongLine(t *testing.T) {
+	c := newTestConn(&lockedWriteCloser{})
+	t.Cleanup(func() { _ = c.Close() })
+	r, w := io.Pipe()
+	c.wg.Add(1)
+	go c.stderrLoop(r)
+
+	// io.Pipe is unbuffered, so every write below only returns once the loop
+	// has consumed it; a loop that stopped reading would block the writer.
+	written := make(chan error, 1)
+	writerDone := make(chan struct{})
+	t.Cleanup(func() {
+		_ = r.Close()
+		_ = w.Close()
+		<-writerDone
+		c.wg.Wait()
+	})
+	go func() {
+		defer close(writerDone)
+		if _, err := w.Write([]byte(strings.Repeat("x", 2*1024*1024) + "\n")); err != nil {
+			written <- err
+			return
+		}
+		_, err := w.Write([]byte("after overlong line\n"))
+		written <- err
+	}()
+
+	select {
+	case err := <-written:
+		if err != nil {
+			t.Fatalf("write stderr: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stderrLoop stopped draining after an over-long line")
+	}
+}
+
+func TestAppServerSession_ResumeDoesNotRequestExtendedHistory(t *testing.T) {
+	s, stdin := newSendTestSession(t, "")
+
+	done := make(chan error, 1)
+	go func() {
+		done <- s.ensureThread("thread-existing")
+	}()
+
+	line := waitForWrittenJSONLine(t, stdin)
+	var request struct {
+		ID     int64          `json:"id"`
+		Method string         `json:"method"`
+		Params map[string]any `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(line), &request); err != nil {
+		t.Fatalf("decode request %q: %v", line, err)
+	}
+	if request.Method != "thread/resume" {
+		t.Fatalf("method = %q, want thread/resume", request.Method)
+	}
+	if got := request.Params["threadId"]; got != "thread-existing" {
+		t.Fatalf("threadId = %#v, want thread-existing", got)
+	}
+	if got := request.Params["persistExtendedHistory"]; got != false {
+		t.Fatalf("persistExtendedHistory = %#v, want false", got)
+	}
+	if got := request.Params["excludeTurns"]; got != true {
+		t.Fatalf("excludeTurns = %#v, want true", got)
+	}
+
+	s.currentConn().handleResponse(rpcResponseEnvelope{
+		ID: request.ID,
+		Result: json.RawMessage(
+			`{"cwd":"/tmp/project","model":"gpt-test","thread":{"id":"thread-existing"}}`,
+		),
+	})
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ensureThread() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for thread resume")
 	}
 }
 
@@ -420,7 +619,7 @@ func TestAppServerSession_SendRejectsMismatchedSteeringTurn(t *testing.T) {
 // display modes drop. A long turn therefore looked frozen until it ended, and a
 // mid-turn course correction produced no visible answer.
 func TestAppServerSession_CommentaryAgentMessageEmitsTextImmediately(t *testing.T) {
-	s := &appServerSession{events: make(chan core.Event, 4), currentTurn: "turn-1"}
+	s := newNotificationTestSession(t, "turn-1")
 
 	s.handleNotification("item/completed", mustMarshalItemNotification(t, map[string]any{
 		"type": "agentMessage", "text": "switching to the other repo instead", "phase": "commentary",
@@ -441,7 +640,7 @@ func TestAppServerSession_CommentaryAgentMessageEmitsTextImmediately(t *testing.
 }
 
 func TestAppServerSession_CommentarySurvivesToolBoundary(t *testing.T) {
-	s := &appServerSession{events: make(chan core.Event, 4), currentTurn: "turn-1"}
+	s := newNotificationTestSession(t, "turn-1")
 
 	s.handleNotification("item/completed", mustMarshalItemNotification(t, map[string]any{
 		"type": "agentMessage", "text": "running the test suite now", "phase": "commentary",
@@ -477,7 +676,7 @@ func TestAppServerSession_TerminalAgentMessageStaysBuffered(t *testing.T) {
 		{name: "final answer", phase: "final_answer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := &appServerSession{events: make(chan core.Event, 4), currentTurn: "turn-1"}
+			s := newNotificationTestSession(t, "turn-1")
 			item := map[string]any{"type": "agentMessage", "text": "the terminal answer"}
 			if tc.phase != "" {
 				item["phase"] = tc.phase
@@ -508,6 +707,77 @@ func mustMarshalItemNotification(t *testing.T, item map[string]any) []byte {
 		t.Fatalf("marshal item notification: %v", err)
 	}
 	return raw
+}
+
+func TestAppServerSession_SteerFailureReleasesStaleTurnForNextSend(t *testing.T) {
+	s, stdin := newSendTestSession(t, "turn-stale", "buffered answer")
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Send("guide stale work", "", nil, nil)
+	}()
+	request := waitForClientRequest(t, stdin)
+	if request.Method != "turn/steer" {
+		t.Fatalf("method = %q, want turn/steer", request.Method)
+	}
+	s.currentConn().handleResponse(rpcResponseEnvelope{
+		ID:    request.ID,
+		Error: &rpcError{Code: -32602, Message: "expectedTurnId does not match active turn"},
+	})
+	err := <-done
+	if err == nil || !strings.Contains(err.Error(), "turn/steer") {
+		t.Fatalf("steer error = %v, want turn/steer failure", err)
+	}
+	currentTurn, pendingMsgs := sendTestState(s)
+	if currentTurn != "" {
+		t.Fatalf("current turn = %q, want stale turn cleared", currentTurn)
+	}
+	if len(pendingMsgs) != 1 || pendingMsgs[0] != "buffered answer" {
+		t.Fatalf("pending messages = %v, want buffered answer preserved", pendingMsgs)
+	}
+
+	go func() {
+		done <- s.Send("start fresh work", "", nil, nil)
+	}()
+	request = waitForClientRequestAt(t, stdin, 1)
+	if request.Method != "turn/start" {
+		t.Fatalf("method = %q, want turn/start", request.Method)
+	}
+	resultJSON, err := json.Marshal(map[string]any{"turn": map[string]any{"id": "turn-fresh"}})
+	if err != nil {
+		t.Fatalf("marshal turn/start response: %v", err)
+	}
+	s.currentConn().handleResponse(rpcResponseEnvelope{ID: request.ID, Result: resultJSON})
+	err = <-done
+	if err != nil {
+		t.Fatalf("next Send() error = %v", err)
+	}
+	currentTurn, _ = sendTestState(s)
+	if currentTurn != "turn-fresh" {
+		t.Fatalf("current turn after recovery = %q, want turn-fresh via turn/start", currentTurn)
+	}
+}
+
+func TestAppServerSession_SteerFailureDoesNotClearDifferentActiveTurn(t *testing.T) {
+	s, stdin := newSendTestSession(t, "turn-old", "buffered answer")
+	done := make(chan error, 1)
+	go func() {
+		done <- s.steerTurn("thread-1", "turn-old", nil)
+	}()
+	request := waitForClientRequest(t, stdin)
+	s.stateMu.Lock()
+	s.currentTurn = "turn-new"
+	s.stateMu.Unlock()
+	s.currentConn().handleResponse(rpcResponseEnvelope{
+		ID:    request.ID,
+		Error: &rpcError{Code: -32602, Message: "expectedTurnId does not match active turn"},
+	})
+	err := <-done
+	if err == nil || !strings.Contains(err.Error(), "expectedTurnId") {
+		t.Fatalf("steer error = %v, want expectedTurnId failure without clearing the new turn", err)
+	}
+	if currentTurn, _ := sendTestState(s); currentTurn != "turn-new" {
+		t.Fatalf("current turn = %q, want newer turn retained", currentTurn)
+	}
 }
 
 func TestMapAppServerRateLimits_PrefersMultiBucketView(t *testing.T) {
@@ -553,6 +823,7 @@ func TestAppServerSession_HandleRequestUserInputEmitsAskQuestion(t *testing.T) {
 	s := &appServerSession{
 		events:           make(chan core.Event, 4),
 		ctx:              context.Background(),
+		currentTurn:      "turn-1",
 		pendingApprovals: make(map[string]chan core.PermissionResult),
 		conn:             c,
 		pinned:           true,
@@ -614,6 +885,7 @@ func TestAppServerSession_HandleRequestUserInputWritesCodexResponse(t *testing.T
 	s := &appServerSession{
 		events:           make(chan core.Event, 4),
 		ctx:              context.Background(),
+		currentTurn:      "turn-1",
 		pendingApprovals: make(map[string]chan core.PermissionResult),
 		conn:             c,
 		pinned:           true,
@@ -675,6 +947,107 @@ func TestAppServerSession_HandleRequestUserInputWritesCodexResponse(t *testing.T
 	}
 }
 
+func TestAppServerSession_RejectsInterleavedChildServerRequests(t *testing.T) {
+	stdin := &lockedWriteCloser{}
+	conn := newTestConn(stdin)
+	t.Cleanup(func() { _ = conn.Close() })
+	s := newPinnedSession(t, conn, "parent-thread", "parent-turn")
+
+	request := func(id, method, threadID, turnID string) {
+		t.Helper()
+		methodJSON, err := json.Marshal(method)
+		if err != nil {
+			t.Fatalf("marshal method: %v", err)
+		}
+		conn.routeServerRequest(map[string]json.RawMessage{
+			"id":     json.RawMessage(`"` + id + `"`),
+			"method": methodJSON,
+			"params": serverRequestParams(t, map[string]any{
+				"threadId": threadID, "turnId": turnID,
+				"command": "echo child", "permissions": map[string]any{"network": true},
+				"questions": []any{map[string]any{"id": "q", "header": "Q", "question": "Child question?"}},
+			}),
+		})
+	}
+
+	request("child-1-command", "item/commandExecution/requestApproval", "child-thread-1", "child-turn-1")
+	request("parent-command", "item/commandExecution/requestApproval", "parent-thread", "parent-turn")
+	request("child-2-file", "item/fileChange/requestApproval", "child-thread-2", "child-turn-2")
+	request("child-2-permissions", "item/permissions/requestApproval", "child-thread-2", "child-turn-2")
+	request("child-3-question", "item/tool/requestUserInput", "child-thread-3", "child-turn-3")
+	request("child-3-tool", "item/tool/call", "child-thread-3", "child-turn-3")
+	request("stale-parent-turn", "item/commandExecution/requestApproval", "parent-thread", "old-turn")
+
+	select {
+	case event := <-s.events:
+		if event.Type != core.EventPermissionRequest || event.RequestID != `"parent-command"` || event.ToolName != "Bash" {
+			t.Fatalf("event = %#v, want only parent Bash approval", event)
+		}
+		if err := s.RespondPermission(event.RequestID, core.PermissionResult{Behavior: "allow"}); err != nil {
+			t.Fatalf("respond to parent approval: %v", err)
+		}
+	default:
+		t.Fatal("parent approval was not emitted")
+	}
+	select {
+	case event := <-s.events:
+		t.Fatalf("child request leaked event %#v", event)
+	default:
+	}
+	if got := appServerCurrentTurn(s); got != "parent-turn" {
+		t.Fatalf("current turn = %q, want parent-turn", got)
+	}
+
+	var responses map[string]map[string]json.RawMessage
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		responses = make(map[string]map[string]json.RawMessage)
+		for _, line := range strings.Split(strings.TrimSpace(stdin.String()), "\n") {
+			if line == "" {
+				continue
+			}
+			var response struct {
+				ID     string                     `json:"id"`
+				Result map[string]json.RawMessage `json:"result"`
+			}
+			if err := json.Unmarshal([]byte(line), &response); err != nil {
+				t.Fatalf("decode response %q: %v", line, err)
+			}
+			responses[response.ID] = response.Result
+		}
+		if len(responses) == 7 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(responses) != 7 {
+		t.Fatalf("responses = %v, want all seven requests answered", responses)
+	}
+	for _, id := range []string{"child-1-command", "child-2-file", "stale-parent-turn"} {
+		if string(responses[id]["decision"]) != `"decline"` {
+			t.Fatalf("%s response = %s, want decline", id, responses[id]["decision"])
+		}
+	}
+	if string(responses["parent-command"]["decision"]) != `"accept"` {
+		t.Fatalf("parent response = %s, want accept", responses["parent-command"]["decision"])
+	}
+	if string(responses["child-2-permissions"]["permissions"]) != `{}` {
+		t.Fatalf("child permissions response = %s, want empty permissions", responses["child-2-permissions"]["permissions"])
+	}
+	if string(responses["child-3-question"]["answers"]) != `{}` {
+		t.Fatalf("child question response = %s, want empty answers", responses["child-3-question"]["answers"])
+	}
+	if string(responses["child-3-tool"]["success"]) != `false` {
+		t.Fatalf("child tool response = %s, want unavailable", responses["child-3-tool"]["success"])
+	}
+	s.approvalsMu.Lock()
+	pendingCount := len(s.pendingApprovals)
+	s.approvalsMu.Unlock()
+	if pendingCount != 0 {
+		t.Fatalf("pending approvals = %d, want none", pendingCount)
+	}
+}
+
 var _ interface {
 	GetUsage(context.Context) (*core.UsageReport, error)
 } = (*appServerSession)(nil)
@@ -703,6 +1076,357 @@ func (w *lockedWriteCloser) String() string {
 }
 
 var _ io.WriteCloser = (*lockedWriteCloser)(nil)
+
+func newTransportTestSession(t *testing.T) *appServerSession {
+	t.Helper()
+	conn := newTestConn(&lockedWriteCloser{})
+	t.Cleanup(func() { _ = conn.Close() })
+	return newPinnedSession(t, conn, "thread-1", "turn-1")
+}
+
+func awaitTransportTest(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("app-server operation did not finish")
+	}
+}
+
+func TestAppServerSession_TransportEOFFinishesActiveTurn(t *testing.T) {
+	s := newTransportTestSession(t)
+	conn := s.currentConn()
+	rpc := make(chan rpcResponseEnvelope, 1)
+	approval := make(chan core.PermissionResult, 1)
+	conn.pendingMu.Lock()
+	conn.pending = map[int64]chan rpcResponseEnvelope{1: rpc}
+	conn.pendingMu.Unlock()
+	s.pendingApprovals = map[string]chan core.PermissionResult{"approval": approval}
+	conn.wg.Add(1)
+	conn.readLoop(strings.NewReader(""))
+	select {
+	case event := <-s.events:
+		if event.Type != core.EventError || !errors.Is(event.Error, io.EOF) {
+			t.Fatalf("EOF event = %#v, want terminal EOF error", event)
+		}
+	default:
+		t.Fatal("EOF left the active turn waiting without a terminal event")
+	}
+	if conn.Alive() || s.currentTurn != "" {
+		t.Fatal("EOF left the transport or turn active")
+	}
+	select {
+	case response := <-rpc:
+		if response.Error == nil {
+			t.Fatal("pending RPC was not rejected")
+		}
+	default:
+		t.Fatal("pending RPC was not released")
+	}
+	select {
+	case result := <-approval:
+		if result.Behavior != "deny" {
+			t.Fatalf("pending approval = %#v", result)
+		}
+	default:
+		t.Fatal("pending approval was not released")
+	}
+}
+
+func TestAppServerSession_TransportEOFDoesNotDuplicateTerminal(t *testing.T) {
+	for _, state := range []string{"idle", "completed", "failed", "error", "canceled"} {
+		t.Run(state, func(t *testing.T) {
+			s := newTransportTestSession(t)
+			conn := s.currentConn()
+			switch state {
+			case "idle":
+				s.currentTurn = ""
+			case "completed":
+				s.handleNotification("turn/completed", json.RawMessage(`{"turn":{"id":"turn-1"}}`))
+			case "failed":
+				s.handleNotification("turn/completed", json.RawMessage(`{"turn":{"id":"turn-1","status":"failed"}}`))
+			case "error":
+				s.handleNotification("error", json.RawMessage(`{"message":"failed"}`))
+			case "canceled":
+				s.cancel()
+			}
+			before := len(s.events)
+			conn.wg.Add(1)
+			conn.readLoop(strings.NewReader(""))
+			if len(s.events) != before {
+				t.Fatalf("EOF emitted an extra terminal event after %s", state)
+			}
+		})
+	}
+}
+
+func TestAppServerSession_TransportReadFailureFinishesTurn(t *testing.T) {
+	s := newTransportTestSession(t)
+	conn := s.currentConn()
+	failure := errors.New("broken transport")
+	conn.wg.Add(1)
+	conn.readLoop(iotest.ErrReader(failure))
+	select {
+	case event := <-s.events:
+		if event.Type != core.EventError || !errors.Is(event.Error, failure) {
+			t.Fatalf("read failure = %#v", event)
+		}
+	default:
+		t.Fatal("read failure did not finish the turn")
+	}
+	if conn.Alive() || s.currentTurn != "" {
+		t.Fatal("read failure left the transport or turn active")
+	}
+}
+
+func TestAppServerSession_TransportIdleErrorRemainsVisible(t *testing.T) {
+	s := newTransportTestSession(t)
+	s.currentTurn = ""
+	s.handleNotification("error", json.RawMessage(`{"message":"connection error"}`))
+	select {
+	case event := <-s.events:
+		if event.Type != core.EventError || event.Error.Error() != "connection error" {
+			t.Fatalf("idle error = %#v", event)
+		}
+	default:
+		t.Fatal("connection error outside a turn was suppressed")
+	}
+}
+
+func TestAppServerSession_TerminalSurvivesFullQueue(t *testing.T) {
+	for _, terminal := range []core.Event{
+		{Type: core.EventResult, Done: true},
+		{Type: core.EventError, Error: io.EOF},
+		{Type: core.EventText, Done: true},
+	} {
+		t.Run(string(terminal.Type), func(t *testing.T) {
+			s := newTransportTestSession(t)
+			for i := 0; i < cap(s.events); i++ {
+				s.events <- core.Event{Type: core.EventThinking, Content: "queued"}
+			}
+			done := make(chan struct{})
+			go func() { s.emit(terminal); close(done) }()
+			select {
+			case <-done:
+				t.Fatal("terminal delivery returned while the queue was full")
+			case <-time.After(20 * time.Millisecond):
+			}
+			for i := 0; i < cap(s.events); i++ {
+				if event := <-s.events; event.Type != core.EventThinking || event.Content != "queued" {
+					t.Fatalf("queued event %d was displaced: %#v", i, event)
+				}
+			}
+			awaitTransportTest(t, done)
+			select {
+			case event := <-s.events:
+				if event.Type != terminal.Type || event.Done != terminal.Done || event.Error != terminal.Error {
+					t.Fatalf("terminal = %#v, want %#v", event, terminal)
+				}
+			default:
+				t.Fatal("full queue dropped the terminal event")
+			}
+		})
+	}
+}
+
+func TestAppServerSession_CloseUnblocksTerminalDelivery(t *testing.T) {
+	s := newTransportTestSession(t)
+	s.currentTurn = ""
+	for i := 0; i < cap(s.events); i++ {
+		s.events <- core.Event{Type: core.EventThinking}
+	}
+	done := make(chan struct{})
+	var emitWG sync.WaitGroup
+	emitWG.Add(1)
+	go func() { defer emitWG.Done(); s.emitError(io.EOF); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("terminal delivery returned before cancellation or queue space")
+	case <-time.After(20 * time.Millisecond):
+	}
+	closed := make(chan struct{})
+	go func() { _ = s.Close(); close(closed) }()
+	awaitTransportTest(t, done)
+	awaitTransportTest(t, closed)
+	// A publisher outside readLoop may race with or follow Close.
+	s.emitError(io.EOF)
+}
+
+type transportTestWriter func([]byte) (int, error)
+
+func (w transportTestWriter) Write(p []byte) (int, error) { return w(p) }
+func (transportTestWriter) Close() error                  { return nil }
+
+func TestAppServerSession_LateStartResponseCannotReviveTurn(t *testing.T) {
+	for _, state := range []string{"eof", "completed", "completed_then_eof", "failed"} {
+		t.Run(state, func(t *testing.T) {
+			s := newTransportTestSession(t)
+			conn := s.currentConn()
+			s.currentTurn = ""
+			conn.stdin = transportTestWriter(func(p []byte) (int, error) {
+				var request struct {
+					ID int64 `json:"id"`
+				}
+				if err := json.Unmarshal(p, &request); err != nil {
+					return 0, err
+				}
+				if state == "eof" {
+					conn.wg.Add(1)
+					conn.readLoop(strings.NewReader(""))
+				}
+				conn.handleResponse(rpcResponseEnvelope{ID: request.ID, Result: json.RawMessage(`{"turn":{"id":"turn-1"}}`)})
+				if state != "eof" {
+					s.handleNotification("turn/started", json.RawMessage(`{"turn":{"id":"turn-1"}}`))
+					status := "completed"
+					if state == "failed" {
+						status = "failed"
+					}
+					s.handleNotification("turn/completed", json.RawMessage(fmt.Sprintf(`{"turn":{"id":"turn-1","status":%q}}`, status)))
+				}
+				if strings.Contains(state, "eof") && state != "eof" {
+					conn.wg.Add(1)
+					conn.readLoop(strings.NewReader(""))
+				}
+				return len(p), nil
+			})
+			err := s.Send("hello", "", nil, nil)
+			if state == "eof" && err == nil {
+				t.Fatal("turn/start succeeded after EOF without a terminal event")
+			}
+			if state != "eof" && err != nil {
+				t.Fatalf("finished turn became a send failure: %v", err)
+			}
+			if s.currentTurn != "" {
+				t.Fatal("late turn/start response revived the finished turn")
+			}
+		})
+	}
+}
+
+func TestAppServerSession_EOFReleasesRPCBeforeTerminalBackpressure(t *testing.T) {
+	s := newTransportTestSession(t)
+	conn := s.currentConn()
+	for i := 0; i < cap(s.events); i++ {
+		s.events <- core.Event{Type: core.EventThinking}
+	}
+	rpc := make(chan rpcResponseEnvelope, 1)
+	approval := make(chan core.PermissionResult, 1)
+	conn.pendingMu.Lock()
+	conn.pending = map[int64]chan rpcResponseEnvelope{1: rpc}
+	conn.pendingMu.Unlock()
+	s.pendingApprovals = map[string]chan core.PermissionResult{"approval": approval}
+	done := make(chan struct{})
+	conn.wg.Add(1)
+	go func() { conn.readLoop(strings.NewReader("")); close(done) }()
+	select {
+	case response := <-rpc:
+		if response.Error == nil || conn.Alive() {
+			t.Fatal("RPC did not observe a dead transport")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("terminal backpressure prevented pending RPC rejection")
+	}
+	select {
+	case <-approval:
+	case <-time.After(5 * time.Second):
+		t.Fatal("terminal backpressure prevented approval rejection")
+	}
+	for i := 0; i < cap(s.events); i++ {
+		<-s.events
+	}
+	awaitTransportTest(t, done)
+	select {
+	case event := <-s.events:
+		if event.Type != core.EventError || !errors.Is(event.Error, io.EOF) {
+			t.Fatalf("EOF terminal = %#v", event)
+		}
+	default:
+		t.Fatal("EOF terminal was lost under backpressure")
+	}
+}
+
+// Use connect's real pipes and process lifecycle without invoking Codex.
+func TestAppServerSession_ProcessExitFinishesOnce(t *testing.T) {
+	for _, mode := range []string{"eof", "completed", "failed", "completed_then_failed_exit"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cmd := exec.Command(os.Args[0], "-test.run=^TestAppServerTransportProcessHelper$", "--")
+			cmd.Env = append(os.Environ(),
+				"CC_CONNECT_TRANSPORT_HELPER="+mode,
+				"GORACE=atexit_sleep_ms=0",
+			)
+			cmd.Dir = t.TempDir()
+			stdin, err := cmd.StdinPipe()
+			if err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			stderr, err := cmd.StderrPipe()
+			if err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			conn := &appServerConn{
+				gen:      1,
+				ctx:      ctx,
+				cancel:   cancel,
+				cmd:      cmd,
+				stdin:    stdin,
+				pending:  map[int64]chan rpcResponseEnvelope{},
+				sessions: map[*appServerSession]struct{}{},
+				routes:   map[string]*appServerSession{},
+			}
+			conn.alive.Store(true)
+			if err := cmd.Start(); err != nil {
+				_ = conn.Close()
+				t.Fatal(err)
+			}
+			s := newPinnedSession(t, conn, "thread-1", "turn-1")
+			t.Cleanup(func() { _ = conn.Close() })
+			conn.wg.Add(3)
+			go conn.readLoop(stdout)
+			go conn.stderrLoop(stderr)
+			go conn.waitLoop()
+			done := make(chan struct{})
+			go func() { conn.wg.Wait(); close(done) }()
+			awaitTransportTest(t, done)
+			want := core.EventError
+			if strings.HasPrefix(mode, "completed") {
+				want = core.EventResult
+			}
+			if len(s.events) != 1 {
+				t.Fatalf("process exit produced %d events, want one terminal", len(s.events))
+			}
+			if event := <-s.events; event.Type != want {
+				t.Fatalf("process exit event = %#v, want %v", event, want)
+			}
+			if conn.Alive() || s.currentTurn != "" {
+				t.Fatal("process exit left the transport or turn active")
+			}
+		})
+	}
+}
+
+func TestAppServerTransportProcessHelper(t *testing.T) {
+	mode := os.Getenv("CC_CONNECT_TRANSPORT_HELPER")
+	if mode == "" {
+		return
+	}
+	if strings.HasPrefix(mode, "completed") {
+		if _, err := fmt.Fprintln(os.Stdout, `{"method":"turn/completed","params":{"turn":{"id":"turn-1"}}}`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if mode == "failed" || mode == "completed_then_failed_exit" {
+		os.Exit(17)
+	}
+	os.Exit(0)
+}
 
 type blockingWriteCloser struct {
 	started   chan struct{}
@@ -802,14 +1526,15 @@ func newPinnedSession(t *testing.T, conn *appServerConn, threadID, currentTurn s
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	s := &appServerSession{
-		ctx:          ctx,
-		cancel:       cancel,
-		events:       make(chan core.Event, 8),
-		conn:         conn,
-		pinned:       true,
-		connBase:     appServerConnBase{scope: appServerScopeShared},
-		preambleSent: true,
-		currentTurn:  currentTurn,
+		ctx:              ctx,
+		cancel:           cancel,
+		events:           make(chan core.Event, 8),
+		conn:             conn,
+		pinned:           true,
+		connBase:         appServerConnBase{scope: appServerScopeShared},
+		preambleSent:     true,
+		currentTurn:      currentTurn,
+		pendingApprovals: make(map[string]chan core.PermissionResult),
 	}
 	s.alive.Store(true)
 	s.threadID.Store(threadID)
@@ -838,6 +1563,42 @@ func sendAndRespond(t *testing.T, s *appServerSession, stdin *lockedWriteCloser,
 		t.Fatal("timed out waiting for Send")
 		return clientRequestProbe{}, nil
 	}
+}
+
+func notificationProbe(t *testing.T, params any) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(params)
+	if err != nil {
+		t.Fatalf("marshal notification: %v", err)
+	}
+	return raw
+}
+
+func tokenUsageNotificationProbe(t *testing.T, threadID, turnID string, totalTokens int) json.RawMessage {
+	t.Helper()
+	return notificationProbe(t, map[string]any{
+		"threadId": threadID,
+		"turnId":   turnID,
+		"tokenUsage": map[string]any{
+			"total": map[string]any{},
+			"last": map[string]any{
+				"totalTokens": totalTokens,
+			},
+			"modelContextWindow": 258400,
+		},
+	})
+}
+
+func appServerCurrentTurn(s *appServerSession) string {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.currentTurn
+}
+
+func appServerPendingMessages(s *appServerSession) []string {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return append([]string(nil), s.pendingMsgs...)
 }
 
 func sendTestState(s *appServerSession) (string, []string) {
@@ -1026,6 +1787,17 @@ func TestAppServerEnvForScope(t *testing.T) {
 	// scope=process keeps today's private-child behaviour untouched.
 	if got := appServerEnvForScope(env, appServerScopeProcess, "shengsuanyun"); len(got) != len(env) {
 		t.Fatalf("process env = %#v, want the original env", got)
+	}
+}
+
+func TestAppServerConnIdentitySeparatesActiveProviders(t *testing.T) {
+	base := appServerConnBase{scope: appServerScopeShared, modelProvider: "provider-a"}
+	a := appServerConnIdentity{base: base, envPrint: "same-env", provPrint: "same-providers"}
+	base.modelProvider = "provider-b"
+	b := appServerConnIdentity{base: base, envPrint: "same-env", provPrint: "same-providers"}
+
+	if a.key() == b.key() {
+		t.Fatal("shared app-server identities ignored the active provider")
 	}
 }
 

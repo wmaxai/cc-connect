@@ -145,12 +145,12 @@ func TestIntegration_SharedAppServerServesTwoProjects(t *testing.T) {
 	baseB := shared
 	baseB.workDir = dirB
 
-	sessionA, err := newAppServerSession(ctx, baseA, dirA, "", "", "yolo", "", "", "", "", "")
+	sessionA, err := newAppServerSession(ctx, baseA, dirA, "", "", "yolo", "", "", "", "", "", "", 0)
 	if err != nil {
 		t.Fatalf("start session A: %v", err)
 	}
 	defer func() { _ = sessionA.Close() }()
-	sessionB, err := newAppServerSession(ctx, baseB, dirB, "", "", "yolo", "", "", "", "", "")
+	sessionB, err := newAppServerSession(ctx, baseB, dirB, "", "", "yolo", "", "", "", "", "", "", 0)
 	if err != nil {
 		t.Fatalf("start session B: %v", err)
 	}
@@ -181,7 +181,7 @@ func TestIntegration_SharedAppServerServesTwoProjects(t *testing.T) {
 	privateBase := shared
 	privateBase.scope = appServerScopeProcess
 	privateBase.workDir = dirA
-	privateSession, err := newAppServerSession(ctx, privateBase, dirA, "", "", "yolo", "", "", "", "", "")
+	privateSession, err := newAppServerSession(ctx, privateBase, dirA, "", "", "yolo", "", "", "", "", "", "", 0)
 	if err != nil {
 		t.Fatalf("start private session: %v", err)
 	}
