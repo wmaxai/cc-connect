@@ -14,6 +14,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/chenhg5/cc-connect/core"
 )
 
 // Opt in with CC_CODEX_INTEGRATION_BIN=/absolute/path/to/codex. The real CLI
@@ -160,6 +162,77 @@ func TestAppServerSession_UsesConfiguredCommandAndArguments(t *testing.T) {
 	if starts != 1 || resumes != 1 || turns != 2 {
 		t.Fatalf("start/resume/turn counts = %d/%d/%d, want 1/1/2", starts, resumes, turns)
 	}
+}
+
+func TestAppServerSession_LaunchPinsActiveProvider(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fallback executable fixture uses a POSIX shell")
+	}
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte("#!/bin/sh\nexit 89\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("CC_CODEX_COMMAND_TEST", "1")
+	trace := filepath.Join(dir, "requests.jsonl")
+	t.Setenv("CC_CODEX_COMMAND_TRACE", trace)
+
+	agent, err := New(map[string]any{
+		"backend": "app_server", "work_dir": dir, "codex_home": filepath.Join(dir, "codex-home"),
+		"cmd":   []string{bin, "-test.run=^TestAppServerCommandProcess$"},
+		"model": "test-model", "mode": "suggest",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := agent.(*Agent)
+	a.SetProviders([]core.ProviderConfig{{
+		Name: "capture", BaseURL: "http://127.0.0.1:1/v1", APIKey: "sk-test", CodexWireAPI: "responses",
+	}})
+	if !a.SetActiveProvider("capture") {
+		t.Fatal("SetActiveProvider(capture) = false")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s, err := a.StartSession(ctx, "")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	if err := s.Send("probe", "message", nil, nil); err != nil {
+		_ = s.Close()
+		t.Fatalf("Send: %v", err)
+	}
+	_ = s.Close()
+
+	data, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	for scanner.Scan() {
+		var record struct {
+			Args []string `json:"args"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
+			t.Fatal(err)
+		}
+		if len(record.Args) == 0 {
+			continue
+		}
+		if !containsSequence(record.Args, []string{"-c", `model_provider="capture"`}) {
+			t.Fatalf("launched args do not pin the active provider: %q", record.Args)
+		}
+		return
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	t.Fatal("app-server launch arguments were not recorded")
 }
 
 // This test binary doubles as the configured app-server executable.

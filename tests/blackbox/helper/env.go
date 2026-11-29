@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -665,9 +666,14 @@ type fakeProviderConfig struct {
 	Env     map[string]string
 }
 
+var fakeProviderSeq atomic.Uint64
+
 func fakeProvider(fake *fakemodel.Server, agentType string) fakeProviderConfig {
 	p := fakeProviderConfig{
-		Name:    "blackbox-fake",
+		// app-server providers are registered process-wide. Parallel blackbox
+		// cases each have their own fake server, so a fixed name would pin later
+		// cases to the first (already closed) fake model URL.
+		Name:    fmt.Sprintf("blackbox-fake-%d", fakeProviderSeq.Add(1)),
 		APIKey:  "sk-blackbox-fake",
 		BaseURL: fake.URL(),
 		// Keep loopback traffic off any HTTP(S) proxy in the environment.

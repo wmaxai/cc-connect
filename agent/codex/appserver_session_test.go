@@ -1790,6 +1790,17 @@ func TestAppServerEnvForScope(t *testing.T) {
 	}
 }
 
+func TestAppServerConnIdentitySeparatesActiveProviders(t *testing.T) {
+	base := appServerConnBase{scope: appServerScopeShared, modelProvider: "provider-a"}
+	a := appServerConnIdentity{base: base, envPrint: "same-env", provPrint: "same-providers"}
+	base.modelProvider = "provider-b"
+	b := appServerConnIdentity{base: base, envPrint: "same-env", provPrint: "same-providers"}
+
+	if a.key() == b.key() {
+		t.Fatal("shared app-server identities ignored the active provider")
+	}
+}
+
 func TestAppServerProviderDefsFromCore(t *testing.T) {
 	defs := appServerProviderDefsFromCore([]core.ProviderConfig{
 		{Name: "shengsuanyun", BaseURL: "https://api.example/v1", APIKey: "sk-1", CodexWireAPI: "responses"},

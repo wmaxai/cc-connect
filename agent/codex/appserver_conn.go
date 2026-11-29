@@ -191,14 +191,17 @@ func shortHash(in string) string {
 // Provider keys and per-project env are intentionally NOT part of this base:
 // they come from the process-wide provider registry plus the sessions that
 // requested the conn, and only pin the identity when they genuinely differ.
+// The active provider IS process-wide: Codex rejects turn/start when the
+// thread's saved provider differs from the provider the child started with.
 type appServerConnBase struct {
-	cliBin       string
-	cliExtraArgs []string
-	url          string
-	codexHome    string
-	workDir      string
-	env          []string
-	scope        string
+	cliBin        string
+	cliExtraArgs  []string
+	url           string
+	codexHome     string
+	workDir       string
+	modelProvider string
+	env           []string
+	scope         string
 }
 
 // appServerIdentityIgnoredEnv are the env vars that carry per-project provider
@@ -285,6 +288,7 @@ func (id appServerConnIdentity) key() string {
 		id.base.url,
 		id.base.codexHome,
 		id.workDirKey(),
+		id.base.modelProvider,
 		id.provPrint,
 		id.envPrint,
 	}, "\x1f")
@@ -300,8 +304,8 @@ func (id appServerConnIdentity) workDirKey() string {
 }
 
 func (id appServerConnIdentity) describe() string {
-	return fmt.Sprintf("scope=%s bin=%s url=%s codex_home=%s providers=%d env=%s",
-		id.base.scope, id.base.cliBin, id.base.url, id.base.codexHome, len(id.providers), id.envPrint)
+	return fmt.Sprintf("scope=%s bin=%s url=%s codex_home=%s provider=%s providers=%d env=%s",
+		id.base.scope, id.base.cliBin, id.base.url, id.base.codexHome, id.base.modelProvider, len(id.providers), id.envPrint)
 }
 
 type appServerConn struct {
@@ -526,8 +530,11 @@ func spawnAppServerConn(id appServerConnIdentity, gen int64, pooled bool) (*appS
 	if listenURL := appServerListenURL(base.url); listenURL != "" {
 		args = append(args, "--listen", listenURL)
 	}
-	// Register every known provider on the child, then pick one per thread via
-	// thread/start's modelProvider. This is the multiplex shape hermes uses.
+	// Register every known provider on the child. Codex 0.167 rejects a turn
+	// when the thread provider differs from the current process provider, so
+	// the child is pinned to the session's active provider below; shared
+	// app-servers with different active providers are kept separate by the
+	// pool identity instead of attempting an unsafe in-process switch.
 	for _, def := range id.providers {
 		args = append(args, "-c", fmt.Sprintf("model_providers.%s.name=%q", def.Name, def.Name))
 		args = append(args, "-c", fmt.Sprintf("model_providers.%s.base_url=%q", def.Name, def.BaseURL))
@@ -535,6 +542,9 @@ func spawnAppServerConn(id appServerConnIdentity, gen int64, pooled bool) (*appS
 		if def.WireAPI != "" {
 			args = append(args, "-c", fmt.Sprintf("model_providers.%s.wire_api=%q", def.Name, def.WireAPI))
 		}
+	}
+	if provider := strings.TrimSpace(base.modelProvider); provider != "" {
+		args = append(args, "-c", fmt.Sprintf("model_provider=%q", provider))
 	}
 
 	bin, err := resolveCodexExecutable(base.cliBin)

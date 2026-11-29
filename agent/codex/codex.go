@@ -616,13 +616,14 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 
 	if backend == "app_server" {
 		base := appServerConnBase{
-			cliBin:       cliBin,
-			cliExtraArgs: cliExtraArgs,
-			url:          appServerURL,
-			codexHome:    codexHome,
-			workDir:      workDir,
-			env:          appServerEnvForScope(extraEnv, appServerScope, provName),
-			scope:        appServerScope,
+			cliBin:        cliBin,
+			cliExtraArgs:  cliExtraArgs,
+			url:           appServerURL,
+			codexHome:     codexHome,
+			workDir:       workDir,
+			modelProvider: provName,
+			env:           appServerEnvForScope(extraEnv, appServerScope, provName),
+			scope:         appServerScope,
 		}
 		return newAppServerSession(ctx, base, workDir, model, reasoningEffort, mode, sessionID, baseURL, provName, systemPrompt, appendPrompt, permissionProfile, requestUserInputTimeout)
 	}
