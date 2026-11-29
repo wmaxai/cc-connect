@@ -7379,6 +7379,23 @@ type controllableAgentSession struct {
 	closeFinished atomic.Bool   // set once Close() has returned
 }
 
+// cancellableControllableSession models an agent with a protocol-level turn
+// cancellation primitive, e.g. Codex app-server's turn/interrupt.
+type cancellableControllableSession struct {
+	*controllableAgentSession
+	cancelCalls atomic.Int32
+	cancelErr   error
+	cancelEvent *Event
+}
+
+func (s *cancellableControllableSession) CancelTurn() error {
+	s.cancelCalls.Add(1)
+	if s.cancelEvent != nil {
+		s.events <- *s.cancelEvent
+	}
+	return s.cancelErr
+}
+
 func newControllableSession(id string) *controllableAgentSession {
 	return &controllableAgentSession{
 		sessionID: id,
@@ -11400,6 +11417,81 @@ func TestEventIdleTimeout_CleansUpSession(t *testing.T) {
 	}
 	if !foundTimeout {
 		t.Fatalf("expected timeout error message, got %v", sent)
+	}
+}
+
+func TestEventIdleTimeout_CancelsActiveTurn(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	base := newControllableSession("idle-cancel")
+	sess := &cancellableControllableSession{controllableAgentSession: base}
+	e := NewEngine("test", &controllableAgent{nextSession: sess}, []Platform{p}, "", LangEnglish)
+	e.SetEventIdleTimeout(50 * time.Millisecond)
+
+	key := "test:idle-cancel"
+	state := &interactiveState{
+		agentSession: sess,
+		platform:     p,
+		replyCtx:     "ctx",
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	session := e.sessions.GetOrCreateActive(key)
+	session.TryLock()
+
+	done := make(chan struct{})
+	go func() {
+		e.processInteractiveEvents(state, session, e.sessions, key, "", time.Now(), nil, nil, nil, 0)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("processInteractiveEvents did not return after idle timeout")
+	}
+	if calls := sess.cancelCalls.Load(); calls != 1 {
+		t.Fatalf("CancelTurn calls = %d, want 1", calls)
+	}
+}
+
+func TestMaxTurnTime_CancelsActiveTurnBeforeCleanup(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	base := newControllableSession("max-turn-cancel")
+	sess := &cancellableControllableSession{
+		controllableAgentSession: base,
+		cancelEvent:              &Event{Type: EventResult, Content: "interrupted", Done: true},
+	}
+	e := NewEngine("test", &controllableAgent{nextSession: sess}, []Platform{p}, "", LangEnglish)
+	e.SetMaxTurnTime(50 * time.Millisecond)
+
+	key := "test:max-turn-cancel"
+	state := &interactiveState{
+		agentSession: sess,
+		platform:     p,
+		replyCtx:     "ctx",
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	session := e.sessions.GetOrCreateActive(key)
+	session.TryLock()
+
+	done := make(chan struct{})
+	go func() {
+		e.processInteractiveEvents(state, session, e.sessions, key, "", time.Now(), nil, nil, nil, 0)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("processInteractiveEvents did not return after max turn timeout")
+	}
+	if calls := sess.cancelCalls.Load(); calls != 1 {
+		t.Fatalf("CancelTurn calls = %d, want 1", calls)
 	}
 }
 

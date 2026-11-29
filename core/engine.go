@@ -5192,6 +5192,35 @@ var agentErrorHandlers = []agentErrorHandler{
 	{"Session not found", MsgSessionNotFound},
 }
 
+// cancelAgentTurnForTimeout uses the protocol-level cancellation path when the
+// agent supports it. Closing an app-server thread is not equivalent: in shared
+// scope it only removes the notification route and leaves the turn running.
+func (e *Engine) cancelAgentTurnForTimeout(state *interactiveState, sessionKey, reason string) bool {
+	if state == nil {
+		return false
+	}
+	state.mu.Lock()
+	agentSession := state.agentSession
+	state.mu.Unlock()
+	if agentSession == nil {
+		return false
+	}
+	canceller, ok := agentSession.(AgentSessionCanceller)
+	if !ok {
+		slog.Warn("agent session does not support turn cancellation",
+			"session_key", sessionKey, "reason", reason)
+		return false
+	}
+	if err := canceller.CancelTurn(); err != nil {
+		slog.Warn("agent session CancelTurn failed during timeout",
+			"session_key", sessionKey, "reason", reason, "error", err)
+		return false
+	}
+	slog.Info("agent session turn cancellation requested",
+		"session_key", sessionKey, "reason", reason)
+	return true
+}
+
 func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, lockGen uint64) {
 	if msgID != "" {
 		state.mu.Lock()
@@ -5334,6 +5363,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.eventsNeedResync = true
 			p := state.platform
 			state.mu.Unlock()
+			e.cancelAgentTurnForTimeout(state, sessionKey, "idle timeout")
 			e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), "agent session timed out (no response)"))
 			e.cleanupInteractiveState(sessionKey, state)
 			return
@@ -5349,9 +5379,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError),
 				fmt.Sprintf("agent turn exceeded maximum time (%v), stopping", e.maxTurnTime)))
 
-			// Two-phase shutdown: first try a graceful stop so the agent can
-			// write its final state before dying (preserves --resume ability).
-			// If it doesn't exit within a short grace window, force-kill.
+			// Ask app-server to interrupt the actual turn first. Marking the
+			// engine state stopped only releases cc-connect's waiters; it does
+			// not stop a turn running inside a shared app-server.
+			e.cancelAgentTurnForTimeout(state, sessionKey, "max_turn_time")
+
+			// Two-phase shutdown: after interrupt, wait briefly for the turn's
+			// terminal event. If it does not arrive, cleanup closes a private
+			// app-server (the default process scope) or detaches the thread.
 			state.markStopped()
 			gracePeriod := 10 * time.Second
 			graceTimer := time.NewTimer(gracePeriod)
